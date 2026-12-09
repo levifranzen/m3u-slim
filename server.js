@@ -1,8 +1,24 @@
 import http from 'node:http';
 
-const SOURCE_M3U = process.env.SOURCE_M3U; // URL da sua lista original
 const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutos em RAM
-let cache = { data: null, expires: 0 };
+const caches = new Map();
+
+// Carrega SOURCE_M3U (rota "/") e qualquer SOURCE_M3U_<NOME> (rota "/<nome>")
+function loadSources() {
+  const sources = new Map();
+  if (process.env.SOURCE_M3U) {
+    sources.set('default', process.env.SOURCE_M3U);
+  }
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.startsWith('SOURCE_M3U_') && value) {
+      const slug = key.slice('SOURCE_M3U_'.length).toLowerCase();
+      sources.set(slug, value);
+    }
+  }
+  return sources;
+}
+
+const sources = loadSources();
 
 function detectQualityGroup(channelName, originalGroup) {
   const name = channelName.toUpperCase();
@@ -36,28 +52,41 @@ function transformM3U(rawText) {
 
 http
   .createServer(async (req, res) => {
-    if (req.url === '/health') {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    const path = url.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+
+    if (path === 'health') {
       res.writeHead(200);
       return res.end('ok');
     }
 
+    const key = path === '' ? 'default' : path;
+    const upstreamUrl = sources.get(key);
+
+    if (!upstreamUrl) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Lista não encontrada.');
+    }
+
     try {
       const now = Date.now();
-      if (!cache.data || now > cache.expires) {
-        const upstream = await fetch(SOURCE_M3U);
+      const cached = caches.get(key);
+
+      if (!cached || now > cached.expires) {
+        const upstream = await fetch(upstreamUrl);
         if (!upstream.ok) throw new Error(`HTTP ${upstream.status}`);
         const text = await upstream.text();
-        cache = { data: transformM3U(text), expires: now + CACHE_TTL_MS };
+        caches.set(key, { data: transformM3U(text), expires: now + CACHE_TTL_MS });
       }
 
       res.writeHead(200, {
         'Content-Type': 'audio/x-mpegurl; charset=utf-8',
-        'Content-Disposition': 'inline; filename="playlist.m3u"',
+        'Content-Disposition': `inline; filename="${key}.m3u"`,
       });
-      res.end(cache.data);
+      res.end(caches.get(key).data);
     } catch (err) {
-      res.writeHead(502, { 'Content-Type': 'text/plain' });
-      res.end(`Erro ao processar lista: ${err.message}`);
+      res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(`Erro ao processar lista (${key}): ${err.message}`);
     }
   })
   .listen(process.env.PORT || 3000);
