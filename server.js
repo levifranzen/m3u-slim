@@ -4,6 +4,12 @@ import fs from 'node:fs';
 const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutos
 const STREAM_EXT = process.env.STREAM_EXT || 'ts'; // 'ts' ou 'm3u8'
 
+// Carrega termos bloqueados separados por vírgula (ex.: "XXX,Adulto,Eventos,PPv")
+const BLOCKED_KEYWORDS = (process.env.BLOCKED_KEYWORDS || '')
+  .split(',')
+  .map((kw) => kw.trim().toUpperCase())
+  .filter(Boolean);
+
 function parseXtreamSource(rawUrl) {
   const parsed = new URL(rawUrl);
   const username = parsed.searchParams.get('username') || parsed.username;
@@ -42,13 +48,20 @@ function loadSources() {
 
 const sources = loadSources();
 
-function detectQualityGroup(channelName, originalCategory) {
+function isBlocked(channelName) {
+  if (BLOCKED_KEYWORDS.length === 0) return false;
+  const upper = channelName.toUpperCase();
+  return BLOCKED_KEYWORDS.some((kw) => upper.includes(kw));
+}
+
+// Retorna o grupo de qualidade ou null para descartar o canal
+function detectQualityGroup(channelName) {
   const name = channelName.toUpperCase();
   if (/\b(4K|UHD|2160P)\b/.test(name)) return 'Canais 4K';
   if (/\b(H\.?265|HEVC)\b/.test(name)) return 'Canais H265';
   if (/\b(FHD|1080P)\b/.test(name)) return 'Canais FHD';
   if (/\b(HD|720P)\b/.test(name)) return 'Canais HD';
-  return originalCategory || 'Outros';
+  return null;
 }
 
 function escapeAttr(val) {
@@ -73,23 +86,11 @@ async function fetchJson(url) {
 }
 
 async function buildM3UFromXtream(src, cacheFile) {
-  const baseApi = `${src.origin}/player_api.php?username=${encodeURIComponent(src.username)}&password=${encodeURIComponent(src.password)}`;
-
-  // Busca categorias e canais ao vivo em paralelo (ignora VOD e Séries)
-  const [categories, streams] = await Promise.all([
-    fetchJson(`${baseApi}&action=get_live_categories`).catch(() => []),
-    fetchJson(`${baseApi}&action=get_live_streams`),
-  ]);
+  const apiUrl = `${src.origin}/player_api.php?username=${encodeURIComponent(src.username)}&password=${encodeURIComponent(src.password)}&action=get_live_streams`;
+  const streams = await fetchJson(apiUrl);
 
   if (!Array.isArray(streams)) {
     throw new Error('Resposta inválida de get_live_streams (credenciais inválidas ou bloqueio).');
-  }
-
-  const categoryMap = new Map();
-  if (Array.isArray(categories)) {
-    for (const cat of categories) {
-      categoryMap.set(String(cat.category_id), cat.category_name);
-    }
   }
 
   const tempFile = `${cacheFile}.tmp`;
@@ -98,15 +99,19 @@ async function buildM3UFromXtream(src, cacheFile) {
   out.write('#EXTM3U\n');
 
   for (const ch of streams) {
-    const name = String(ch.name || `Canal ${ch.stream_id}`).replace(/[\r\n]+/g, ' ').trim();
-    const originalCategory = categoryMap.get(String(ch.category_id)) || '';
-    const group = escapeAttr(detectQualityGroup(name, originalCategory));
+    const name = String(ch.name || '').replace(/[\r\n]+/g, ' ').trim();
+
+    if (isBlocked(name)) continue;
+
+    const qualityGroup = detectQualityGroup(name);
+    if (!qualityGroup) continue;
+
     const tvgId = escapeAttr(ch.epg_channel_id);
     const tvgLogo = escapeAttr(ch.stream_icon);
     const streamUrl = `${src.origin}/live/${encodeURIComponent(src.username)}/${encodeURIComponent(src.password)}/${ch.stream_id}.${STREAM_EXT}`;
 
     out.write(
-      `#EXTINF:-1 tvg-id="${tvgId}" tvg-name="${escapeAttr(name)}" tvg-logo="${tvgLogo}" group-title="${group}",${name}\n${streamUrl}\n`
+      `#EXTINF:-1 tvg-id="${tvgId}" tvg-name="${escapeAttr(name)}" tvg-logo="${tvgLogo}" group-title="${qualityGroup}",${name}\n${streamUrl}\n`
     );
   }
 
@@ -162,5 +167,7 @@ const server = http.createServer(async (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Server listening on 0.0.0.0:${PORT} | Rotas: ${[...sources.keys()].join(', ')}`);
+  console.log(
+    `Server listening on 0.0.0.0:${PORT} | Rotas: ${[...sources.keys()].join(', ')} | Bloqueados: ${BLOCKED_KEYWORDS.length}`
+  );
 });
