@@ -1,18 +1,40 @@
 import http from 'node:http';
+import fs from 'node:fs';
 
-const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutos em RAM
-const caches = new Map();
+const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutos
+const STREAM_EXT = process.env.STREAM_EXT || 'ts'; // 'ts' ou 'm3u8'
 
-// Carrega SOURCE_M3U (rota "/") e qualquer SOURCE_M3U_<NOME> (rota "/<nome>")
+function parseXtreamSource(rawUrl) {
+  const parsed = new URL(rawUrl);
+  const username = parsed.searchParams.get('username') || parsed.username;
+  const password = parsed.searchParams.get('password') || parsed.password;
+
+  if (!username || !password) {
+    throw new Error('URL sem username/password válidos.');
+  }
+
+  return {
+    origin: parsed.origin,
+    username,
+    password,
+  };
+}
+
 function loadSources() {
   const sources = new Map();
-  if (process.env.SOURCE_M3U) {
-    sources.set('default', process.env.SOURCE_M3U);
-  }
+  const add = (slug, val) => {
+    if (!val) return;
+    try {
+      sources.set(slug, parseXtreamSource(val.trim()));
+    } catch (err) {
+      console.error(`Ignorando fonte [${slug}]: ${err.message}`);
+    }
+  };
+
+  add('default', process.env.SOURCE_M3U);
   for (const [key, value] of Object.entries(process.env)) {
-    if (key.startsWith('SOURCE_M3U_') && value) {
-      const slug = key.slice('SOURCE_M3U_'.length).toLowerCase();
-      sources.set(slug, value);
+    if (key.startsWith('SOURCE_M3U_')) {
+      add(key.slice('SOURCE_M3U_'.length).toLowerCase(), value);
     }
   }
   return sources;
@@ -20,73 +42,125 @@ function loadSources() {
 
 const sources = loadSources();
 
-function detectQualityGroup(channelName, originalGroup) {
+function detectQualityGroup(channelName, originalCategory) {
   const name = channelName.toUpperCase();
   if (/\b(4K|UHD|2160P)\b/.test(name)) return 'Canais 4K';
   if (/\b(H\.?265|HEVC)\b/.test(name)) return 'Canais H265';
   if (/\b(FHD|1080P)\b/.test(name)) return 'Canais FHD';
   if (/\b(HD|720P)\b/.test(name)) return 'Canais HD';
-  return originalGroup || 'Outros';
+  return originalCategory || 'Outros';
 }
 
-function transformM3U(rawText) {
-  return rawText
-    .split('\n')
-    .map((line) => {
-      if (!line.startsWith('#EXTINF:')) return line;
-
-      const nameMatch = line.match(/,(.*)$/);
-      const channelName = nameMatch ? nameMatch[1].trim() : '';
-      const groupMatch = line.match(/group-title="([^"]*)"/i);
-      const originalGroup = groupMatch ? groupMatch[1] : '';
-
-      const newGroup = detectQualityGroup(channelName, originalGroup);
-
-      if (groupMatch) {
-        return line.replace(/group-title="[^"]*"/i, `group-title="${newGroup}"`);
-      }
-      return line.replace('#EXTINF:', `#EXTINF: group-title="${newGroup}" `);
-    })
-    .join('\n');
+function escapeAttr(val) {
+  return String(val ?? '').replace(/"/g, "'").replace(/[\r\n]+/g, ' ').trim();
 }
 
-http
-  .createServer(async (req, res) => {
-    const url = new URL(req.url, `http://${req.headers.host}`);
-    const path = url.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+function isCacheValid(filePath) {
+  try {
+    const stats = fs.statSync(filePath);
+    return stats.size > 0 && Date.now() - stats.mtimeMs < CACHE_TTL_MS;
+  } catch {
+    return false;
+  }
+}
 
-    if (path === 'health') {
-      res.writeHead(200);
-      return res.end('ok');
+async function fetchJson(url) {
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'VLC/3.0.20 LibVLC/3.0.20' },
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function buildM3UFromXtream(src, cacheFile) {
+  const baseApi = `${src.origin}/player_api.php?username=${encodeURIComponent(src.username)}&password=${encodeURIComponent(src.password)}`;
+
+  // Busca categorias e canais ao vivo em paralelo (ignora VOD e Séries)
+  const [categories, streams] = await Promise.all([
+    fetchJson(`${baseApi}&action=get_live_categories`).catch(() => []),
+    fetchJson(`${baseApi}&action=get_live_streams`),
+  ]);
+
+  if (!Array.isArray(streams)) {
+    throw new Error('Resposta inválida de get_live_streams (credenciais inválidas ou bloqueio).');
+  }
+
+  const categoryMap = new Map();
+  if (Array.isArray(categories)) {
+    for (const cat of categories) {
+      categoryMap.set(String(cat.category_id), cat.category_name);
+    }
+  }
+
+  const tempFile = `${cacheFile}.tmp`;
+  const out = fs.createWriteStream(tempFile);
+
+  out.write('#EXTM3U\n');
+
+  for (const ch of streams) {
+    const name = String(ch.name || `Canal ${ch.stream_id}`).replace(/[\r\n]+/g, ' ').trim();
+    const originalCategory = categoryMap.get(String(ch.category_id)) || '';
+    const group = escapeAttr(detectQualityGroup(name, originalCategory));
+    const tvgId = escapeAttr(ch.epg_channel_id);
+    const tvgLogo = escapeAttr(ch.stream_icon);
+    const streamUrl = `${src.origin}/live/${encodeURIComponent(src.username)}/${encodeURIComponent(src.password)}/${ch.stream_id}.${STREAM_EXT}`;
+
+    out.write(
+      `#EXTINF:-1 tvg-id="${tvgId}" tvg-name="${escapeAttr(name)}" tvg-logo="${tvgLogo}" group-title="${group}",${name}\n${streamUrl}\n`
+    );
+  }
+
+  await new Promise((resolve, reject) => {
+    out.on('error', reject);
+    out.end(resolve);
+  });
+
+  await fs.promises.rename(tempFile, cacheFile);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const path = url.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+
+  if (path === 'health') {
+    res.writeHead(200);
+    return res.end('ok');
+  }
+
+  const key = path === '' ? 'default' : path;
+  const src = sources.get(key);
+
+  if (!src) {
+    if (path === '') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end(`M3U Quality Router (Xtream Live) online. Rotas: ${[...sources.keys()].join(', ')}`);
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Lista não encontrada.');
+  }
+
+  const cacheFile = `/tmp/m3u_cache_${key}.m3u`;
+
+  try {
+    if (!isCacheValid(cacheFile)) {
+      await buildM3UFromXtream(src, cacheFile);
     }
 
-    const key = path === '' ? 'default' : path;
-    const upstreamUrl = sources.get(key);
-
-    if (!upstreamUrl) {
-      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      return res.end('Lista não encontrada.');
-    }
-
-    try {
-      const now = Date.now();
-      const cached = caches.get(key);
-
-      if (!cached || now > cached.expires) {
-        const upstream = await fetch(upstreamUrl);
-        if (!upstream.ok) throw new Error(`HTTP ${upstream.status}`);
-        const text = await upstream.text();
-        caches.set(key, { data: transformM3U(text), expires: now + CACHE_TTL_MS });
-      }
-
-      res.writeHead(200, {
-        'Content-Type': 'audio/x-mpegurl; charset=utf-8',
-        'Content-Disposition': `inline; filename="${key}.m3u"`,
-      });
-      res.end(caches.get(key).data);
-    } catch (err) {
+    res.writeHead(200, {
+      'Content-Type': 'audio/x-mpegurl; charset=utf-8',
+      'Content-Disposition': `inline; filename="${key}.m3u"`,
+    });
+    fs.createReadStream(cacheFile).pipe(res);
+  } catch (err) {
+    console.error(`Erro [${key}]:`, err);
+    if (!res.headersSent) {
       res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end(`Erro ao processar lista (${key}): ${err.message}`);
+      res.end(`Erro ao consultar Xtream API (${key}): ${err.message}`);
     }
-  })
-  .listen(process.env.PORT || 3000);
+  }
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Server listening on 0.0.0.0:${PORT} | Rotas: ${[...sources.keys()].join(', ')}`);
+});
