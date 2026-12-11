@@ -4,11 +4,41 @@ import fs from 'node:fs';
 const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutos
 const STREAM_EXT = process.env.STREAM_EXT || 'ts'; // 'ts' ou 'm3u8'
 
-// Carrega termos bloqueados separados por vírgula (ex.: "XXX,Adulto,Eventos,PPv")
-const BLOCKED_KEYWORDS = (process.env.BLOCKED_KEYWORDS || '')
+const QUALITY_ALIASES = {
+  '4K': ['4K', 'UHD', '2160P'],
+  H265: ['H\\.?265', 'HEVC'],
+  FHD: ['FHD', '1080P'],
+  HD: ['HD', '720P'],
+};
+
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Carrega EXCLUDE_CATEGORIES (verifica apenas nomes de pastas/categorias)
+const EXCLUDE_CATEGORIES = (process.env.EXCLUDE_CATEGORIES || '')
   .split(',')
-  .map((kw) => kw.trim().toUpperCase())
+  .map((term) => term.trim().toUpperCase())
   .filter(Boolean);
+
+// Carrega INCLUDE_GROUPS na ordem exata configurada (padrão: 4K, H265, FHD, HD)
+function loadIncludeRules() {
+  const raw = process.env.INCLUDE_GROUPS || '4K,H265,FHD,HD';
+  return raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((label) => {
+      const upper = label.toUpperCase();
+      const patterns = QUALITY_ALIASES[upper] || [escapeRegex(upper)];
+      return {
+        groupName: `Canais ${label}`,
+        regex: new RegExp(`\\b(?:${patterns.join('|')})\\b`, 'i'),
+      };
+    });
+}
+
+const INCLUDE_RULES = loadIncludeRules();
 
 function parseXtreamSource(rawUrl) {
   const parsed = new URL(rawUrl);
@@ -48,19 +78,18 @@ function loadSources() {
 
 const sources = loadSources();
 
-function isBlocked(channelName) {
-  if (BLOCKED_KEYWORDS.length === 0) return false;
-  const upper = channelName.toUpperCase();
-  return BLOCKED_KEYWORDS.some((kw) => upper.includes(kw));
+function isCategoryExcluded(categoryName) {
+  if (EXCLUDE_CATEGORIES.length === 0 || !categoryName) return false;
+  const upper = String(categoryName).toUpperCase();
+  return EXCLUDE_CATEGORIES.some((term) => upper.includes(term));
 }
 
-// Retorna o grupo de qualidade ou null para descartar o canal
-function detectQualityGroup(channelName) {
-  const name = channelName.toUpperCase();
-  if (/\b(4K|UHD|2160P)\b/.test(name)) return 'Canais 4K';
-  if (/\b(H\.?265|HEVC)\b/.test(name)) return 'Canais H265';
-  if (/\b(FHD|1080P)\b/.test(name)) return 'Canais FHD';
-  if (/\b(HD|720P)\b/.test(name)) return 'Canais HD';
+function matchIncludeGroup(channelName) {
+  for (const rule of INCLUDE_RULES) {
+    if (rule.regex.test(channelName)) {
+      return rule.groupName;
+    }
+  }
   return null;
 }
 
@@ -86,33 +115,67 @@ async function fetchJson(url) {
 }
 
 async function buildM3UFromXtream(src, cacheFile) {
-  const apiUrl = `${src.origin}/player_api.php?username=${encodeURIComponent(src.username)}&password=${encodeURIComponent(src.password)}&action=get_live_streams`;
-  const streams = await fetchJson(apiUrl);
+  const baseApi = `${src.origin}/player_api.php?username=${encodeURIComponent(src.username)}&password=${encodeURIComponent(src.password)}`;
+
+  const [categories, streams] = await Promise.all([
+    EXCLUDE_CATEGORIES.length > 0
+      ? fetchJson(`${baseApi}&action=get_live_categories`).catch(() => [])
+      : Promise.resolve([]),
+    fetchJson(`${baseApi}&action=get_live_streams`),
+  ]);
 
   if (!Array.isArray(streams)) {
     throw new Error('Resposta inválida de get_live_streams (credenciais inválidas ou bloqueio).');
   }
+
+  // Mapeia IDs das pastas excluídas para descarte em O(1)
+  const excludedCategoryIds = new Set();
+  if (Array.isArray(categories)) {
+    for (const cat of categories) {
+      if (isCategoryExcluded(cat.category_name)) {
+        excludedCategoryIds.add(String(cat.category_id));
+      }
+    }
+  }
+
+  const buckets = new Map(INCLUDE_RULES.map((r) => [r.groupName, []]));
+
+  for (const ch of streams) {
+    if (excludedCategoryIds.has(String(ch.category_id))) continue;
+
+    const name = String(ch.name || '').replace(/[\r\n]+/g, ' ').trim();
+    if (!name) continue;
+
+    const targetGroup = matchIncludeGroup(name);
+    if (!targetGroup) continue;
+
+    buckets.get(targetGroup).push({
+      name,
+      tvgId: escapeAttr(ch.epg_channel_id),
+      tvgLogo: escapeAttr(ch.stream_icon),
+      streamId: ch.stream_id,
+    });
+  }
+
+  const collator = new Intl.Collator('pt-BR', { numeric: true, sensitivity: 'base' });
+  const encodedUser = encodeURIComponent(src.username);
+  const encodedPass = encodeURIComponent(src.password);
 
   const tempFile = `${cacheFile}.tmp`;
   const out = fs.createWriteStream(tempFile);
 
   out.write('#EXTM3U\n');
 
-  for (const ch of streams) {
-    const name = String(ch.name || '').replace(/[\r\n]+/g, ' ').trim();
+  for (const rule of INCLUDE_RULES) {
+    const items = buckets.get(rule.groupName);
+    items.sort((a, b) => collator.compare(a.name, b.name));
 
-    if (isBlocked(name)) continue;
-
-    const qualityGroup = detectQualityGroup(name);
-    if (!qualityGroup) continue;
-
-    const tvgId = escapeAttr(ch.epg_channel_id);
-    const tvgLogo = escapeAttr(ch.stream_icon);
-    const streamUrl = `${src.origin}/live/${encodeURIComponent(src.username)}/${encodeURIComponent(src.password)}/${ch.stream_id}.${STREAM_EXT}`;
-
-    out.write(
-      `#EXTINF:-1 tvg-id="${tvgId}" tvg-name="${escapeAttr(name)}" tvg-logo="${tvgLogo}" group-title="${qualityGroup}",${name}\n${streamUrl}\n`
-    );
+    for (const ch of items) {
+      const streamUrl = `${src.origin}/live/${encodedUser}/${encodedPass}/${ch.streamId}.${STREAM_EXT}`;
+      out.write(
+        `#EXTINF:-1 tvg-id="${ch.tvgId}" tvg-name="${escapeAttr(ch.name)}" tvg-logo="${ch.tvgLogo}" group-title="${escapeAttr(rule.groupName)}",${ch.name}\n${streamUrl}\n`
+      );
+    }
   }
 
   await new Promise((resolve, reject) => {
@@ -128,7 +191,7 @@ const server = http.createServer(async (req, res) => {
   const path = url.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
 
   if (path === 'health') {
-    res.writeHead(200);
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('ok');
   }
 
@@ -144,10 +207,11 @@ const server = http.createServer(async (req, res) => {
     return res.end('Not found.');
   }
 
+  const forceRefresh = url.searchParams.get('refresh') === '1';
   const cacheFile = `/tmp/m3u_cache_${key}.m3u`;
 
   try {
-    if (!isCacheValid(cacheFile)) {
+    if (forceRefresh || !isCacheValid(cacheFile)) {
       await buildM3UFromXtream(src, cacheFile);
     }
 
@@ -167,7 +231,5 @@ const server = http.createServer(async (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(
-    `Server listening on 0.0.0.0:${PORT} | Rotas: ${[...sources.keys()].join(', ')} | Bloqueados: ${BLOCKED_KEYWORDS.length}`
-  );
+  console.log(`Server listening on 0.0.0.0:${PORT} | Fontes carregadas: ${sources.size}`);
 });
