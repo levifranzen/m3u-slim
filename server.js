@@ -138,10 +138,10 @@ const server = http.createServer(async (req, res) => {
   if (!src) {
     if (path === '') {
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-      return res.end(`M3U Quality Router (Xtream Live) online. Rotas: ${[...sources.keys()].join(', ')}`);
+      return res.end('ok');
     }
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    return res.end('Lista não encontrada.');
+    return res.end('Not found.');
   }
 
   const cacheFile = `/tmp/m3u_cache_${key}.m3u`;
