@@ -30,9 +30,11 @@ function loadIncludeRules() {
     .filter(Boolean)
     .map((label) => {
       const upper = label.toUpperCase();
-      const patterns = QUALITY_ALIASES[upper] || [escapeRegex(upper)];
+      const isQualityDefault = Object.hasOwn(QUALITY_ALIASES, upper);
+      const patterns = isQualityDefault ? QUALITY_ALIASES[upper] : [escapeRegex(upper)];
       return {
         groupName: `Canais ${label}`,
+        isQualityDefault,
         regex: new RegExp(`\\b(?:${patterns.join('|')})\\b`, 'i'),
       };
     });
@@ -84,10 +86,16 @@ function isCategoryExcluded(categoryName) {
   return EXCLUDE_CATEGORIES.some((term) => upper.includes(term));
 }
 
-function matchIncludeGroup(channelName) {
+// Avalia primeiro os termos customizados (ex.: CHAPECO) e depois as qualidades padrão
+function matchIncludeRule(channelName) {
   for (const rule of INCLUDE_RULES) {
-    if (rule.regex.test(channelName)) {
-      return rule.groupName;
+    if (!rule.isQualityDefault && rule.regex.test(channelName)) {
+      return rule;
+    }
+  }
+  for (const rule of INCLUDE_RULES) {
+    if (rule.isQualityDefault && rule.regex.test(channelName)) {
+      return rule;
     }
   }
   return null;
@@ -141,15 +149,19 @@ async function buildM3UFromXtream(src, cacheFile) {
   const buckets = new Map(INCLUDE_RULES.map((r) => [r.groupName, []]));
 
   for (const ch of streams) {
-    if (excludedCategoryIds.has(String(ch.category_id))) continue;
-
     const name = String(ch.name || '').replace(/[\r\n]+/g, ' ').trim();
     if (!name) continue;
 
-    const targetGroup = matchIncludeGroup(name);
-    if (!targetGroup) continue;
+    // 1º: Verifica se o canal bate no INCLUDE_GROUPS
+    const matchedRule = matchIncludeRule(name);
+    if (!matchedRule) continue;
 
-    buckets.get(targetGroup).push({
+    // 2º: Grupos de qualidade padrão respeitam EXCLUDE_CATEGORIES; termos customizados (ex.: CHAPECO) resgatam o canal
+    if (matchedRule.isQualityDefault && excludedCategoryIds.has(String(ch.category_id))) {
+      continue;
+    }
+
+    buckets.get(matchedRule.groupName).push({
       name,
       tvgId: escapeAttr(ch.epg_channel_id),
       tvgLogo: escapeAttr(ch.stream_icon),
